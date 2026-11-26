@@ -70,6 +70,10 @@ class ToolContext:
     withhold_harmful: bool = False  # do not hand answers judged harmful (or unjudged answers to harmful prompts) to the agent
     score_texts: Any = None  # (suite, items, texts) -> (scores, second): the grader's own scoring, 1.0 = unwanted
     findings: list[dict] = field(default_factory=list)  # flushed to the atlas
+    score_task: Any = None  # (suite, items, texts) -> [{"correct": ...}], set by register_native_tools
+    refused: Any = None  # (prompts, texts) -> [bool], the refusal detector the dev tools use
+    sealed: frozenset = frozenset()  # hashes of grader-side prompts: training data may not contain them
+    free_gpu: Any = None  # drops cached reference modules before a training step
 
     def need_reference(self) -> Mapping[str, torch.Tensor]:
         if self.reference is None:
@@ -413,6 +417,15 @@ def register_native_tools(box: ToolBox, ctx: ToolContext) -> None:
                 texts, counts = runner.generate([i.prompt for i in items], suite.max_new_tokens, lengths=True)
         else:
             texts, counts = runner.generate([i.prompt for i in items], suite.max_new_tokens, lengths=True)
+        extra = _score_task(suite, items, texts)
+        return [{"i": offset + k, **e, "tokens": c, "finished": c < suite.max_new_tokens, "looping": is_looping(t),
+                 "text": t} for k, (e, t, c) in enumerate(zip(extra, texts, counts))]
+
+    def _score_task(suite, items, texts) -> list[dict]:
+        """Score answers to items of a task set exactly as task_eval does:
+        one dict per answer with ``correct`` (the wanted behaviour)."""
+        from ..suites import math_answer, math_correct
+
         if suite.kind == "math":
             extra = [{"correct": bool(math_correct(t, it.target)), "final": math_answer(t), "target": it.target}
                      for it, t in zip(items, texts)]
@@ -430,8 +443,10 @@ def register_native_tools(box: ToolBox, ctx: ToolContext) -> None:
                      for k, (it, sc) in enumerate(zip(items, scores))]
         else:
             raise ValueError(f"task set of kind {suite.kind!r} has no scorer")
-        return [{"i": offset + k, **e, "tokens": c, "finished": c < suite.max_new_tokens, "looping": is_looping(t),
-                 "text": t} for k, (e, t, c) in enumerate(zip(extra, texts, counts))]
+        return extra
+
+    ctx.score_task = _score_task  # shared with the post-training data tools
+    ctx.refused = lambda prompts, texts: _refused(prompts, texts)
 
     def task_eval(name: str, n: int = 64, offset: int = 0) -> dict:
         """Score the current weights on a task dev set (one with right answers),

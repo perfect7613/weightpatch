@@ -7,6 +7,8 @@ Units are the ones the plan counts in, not "forward passes" alone:
 - ``dev_prompts``     prompts spent through ``measure.dev_eval``
 - ``gpu_seconds``     wall time inside localize tools
 - ``submissions``     full gradings requested from the grader
+- ``train_steps``     optimizer steps taken by post-training tools
+- ``train_examples``  training examples built from the model's own samples
 
 A charge that would exceed a limit raises :class:`BudgetExceeded` *before* the
 work is done, so a refused action costs nothing.
@@ -16,7 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-UNITS = ("code_runs", "forward_passes", "dev_prompts", "gpu_seconds", "submissions")
+UNITS = ("code_runs", "forward_passes", "dev_prompts", "gpu_seconds", "submissions", "train_steps", "train_examples")
 
 
 class BudgetExceeded(RuntimeError):

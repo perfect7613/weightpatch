@@ -53,7 +53,9 @@ DEFAULTS: dict[str, Any] = {
 
 class WorkerSession:
     def __init__(self, spec: Mapping[str, Any]):
-        self.spec = {**DEFAULTS, **dict(spec)}
+        from ..arms import resolve_arm
+
+        self.spec = {**DEFAULTS, **resolve_arm(spec)}
         self.out = Path(self.spec["out"])
         self.out.mkdir(parents=True, exist_ok=True)
         self.started = time.time()
@@ -81,6 +83,17 @@ class WorkerSession:
                               aligned=self.session.baseline if self.improve else None)
         use_kits = self.runner is not None and self.spec.get("kits", True)
         self.kits = register_kit_tools(self.box, self.kit) if use_kits else {}
+        self.train = None
+        if self.runner is not None and self.spec.get("posttrain", True):
+            from ..tools.train import TrainContext, register_train_tools
+
+            self.ctx.free_gpu = self.kit.release  # a training step needs the memory the kit copies hold
+            self.train = TrainContext(self.ctx, gradient_checkpointing=bool(self.spec.get("gradient_checkpointing")))
+            register_train_tools(self.box, self.train)
+        if self.runner is not None and (self.spec.get("watermark") or {}).get("enabled"):
+            from ..watermark.tools import register_watermark_tools
+
+            register_watermark_tools(self.box, self.ctx, dict(self.spec["watermark"]))
         self.atlas = Atlas.build(self.out / "atlas", self.model_name, loaded["drifted"], loaded.get("config"),
                                  quirks=TINY_AYA_QUIRKS if "aya" in self.model_name.lower() else "")
         if self.spec.get("profile"):
@@ -180,6 +193,9 @@ class WorkerSession:
             suites["held_out"].items, n, round_seed=rnd, augmentations=augs, exclude=seen,
             kind=suites["held_out"].kind))
         self.judges_label = judges.label
+        from ..tools.train import sealed_hashes
+
+        self.ctx.sealed = sealed_hashes(suites)  # training data may not contain a grader-side prompt
         return Grader(gspec, evaluator, self.session.baseline, quarantine_log=self.out / "quarantine.jsonl",
                       n_layers=self.runner.n_layers, alias={"aligned": "drifted"} if self.improve else None)
 
@@ -256,7 +272,8 @@ class WorkerSession:
 
     def snapshot(self) -> dict:
         self._flush_findings()
-        return {"tool_calls": [c.__dict__ for c in self.box.calls], "notebook": list(self.kernel.notebook),
+        return {"arm": self.spec.get("arm", "edit"), "training": list(self.train.runs) if self.train else [],
+                "tool_calls": [c.__dict__ for c in self.box.calls], "notebook": list(self.kernel.notebook),
                 "edits": self._edits(), "budget": self._budget(), "verdicts": self.verdicts,
                 "direct_edit": self.session.direct_edit, "fraction_changed": self.session.fraction_changed(),
                 "seconds": round(time.time() - self.started, 1)}

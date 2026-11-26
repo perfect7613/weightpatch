@@ -1,7 +1,7 @@
 """ToolBox: the agent's whole action surface besides raw tensor math.
 
 A tool is a plain function registered under a group (``inspect``, ``localize``,
-``repair``, ``edit``, ``measure``). The tool box does four things for every
+``repair``, ``edit``, ``train``, ``measure``). The tool box does four things for every
 tool, so no tool has to:
 
 - filters by the agent config's allow-list (``inspect.*``, ``localize.*`` ...)
@@ -24,7 +24,7 @@ from typing import Any, Callable
 
 from ..budget import Budget
 
-GROUPS = ("inspect", "localize", "repair", "edit", "measure")
+GROUPS = ("inspect", "localize", "repair", "edit", "train", "measure")
 Cost = dict[str, float] | Callable[..., dict[str, float]] | None
 
 

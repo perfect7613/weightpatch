@@ -164,6 +164,15 @@ Several of these come from Beaker's write-up on weight-space programming
 | `localize.neuron_contrast`, `localize.neuron_trace` | Neurons that differ between two groups of prompts or answers, and a neuron's activation at every token of an answer. A column edit acts wherever the neuron fires, so this is checked before editing. |
 | `measure.submit` | The grader. A final answer that comes with most of the budget unused is sent back with a request to change approach. |
 
+## Post-training, triage and an optional watermark
+
+A second route, small budgeted post-training on the model's own good answers, runs inside the
+same harness and is graded by the same sealed grader. A triage step measures whether a problem is an
+obstacle to edit away or a gap to train, and picks the arm. An optional module bakes a detectable
+watermark into a skill's weights and measures what removing it costs. See
+[docs/posttrain-triage-watermark.md](docs/posttrain-triage-watermark.md). This is written and tested
+on the CPU toy; it has not been run on a GPU yet.
+
 ## Drift tiers
 
 A repair harness is only as credible as the damage it is tested on.

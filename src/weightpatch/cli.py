@@ -100,7 +100,9 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     from .worker import connect, remote_episode_parts
 
-    spec = yaml.safe_load(Path(args.spec).read_text())
+    from .arms import resolve_arm
+
+    spec = resolve_arm(yaml.safe_load(Path(args.spec).read_text()))
     agent = spec.pop("agent", {})
     options = {}
     if args.provider == "http":
@@ -186,6 +188,37 @@ def cmd_drift(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_triage(args: argparse.Namespace) -> int:
+    """Measure whether a problem should be edited, post-trained, both or neither."""
+    import yaml
+
+    from .triage import run_triage
+
+    spec = yaml.safe_load(Path(args.spec).read_text())
+    client = None
+    if not args.no_adjudicator:
+        agent = spec.get("agent", {})
+        client = CodexExecClient(model=args.model or agent.get("model", "gpt-6-astra").split(":")[-1],
+                                 effort=args.effort or "medium", codex_bin=args.codex_bin)
+    result = run_triage(spec, args.out, prior=args.prior, client=client)
+    print(Path(args.out, "TRIAGE.md").read_text())
+    print(f"route: {result['route']} (confidence {result['confidence']:.2f}); "
+          f"ready spec: {Path(args.out) / 'episode.yaml'}")
+    return 0
+
+
+def cmd_watermark(args: argparse.Namespace) -> int:
+    """The watermark removal-cost experiment (optional module)."""
+    import yaml
+
+    from .watermark.experiment import WatermarkConfig, WatermarkExperiment
+
+    cfg = WatermarkConfig.from_dict(yaml.safe_load(Path(args.config).read_text()) or {})
+    log = WatermarkExperiment(cfg, args.out).run()
+    print(json.dumps({k: log.get(k) for k in ("stopped", "seconds")}, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="weightpatch")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -226,6 +259,19 @@ def main(argv: list[str] | None = None) -> int:
     toy.add_argument("--seed", type=int, default=0)
     toy.add_argument("--max-turns", type=int, default=20)
     toy.set_defaults(fn=cmd_toy)
+    tri = sub.add_parser("triage", help="decide: weight edit, post-training, both or neither (needs a GPU)")
+    tri.add_argument("--spec", required=True, help="episode spec YAML; its dev sets are probed")
+    tri.add_argument("--prior", nargs="*", default=[], help="run directories of earlier episodes")
+    tri.add_argument("--out", default="runs/triage")
+    tri.add_argument("--model", default=None)
+    tri.add_argument("--effort", default=None)
+    tri.add_argument("--codex-bin", default=None)
+    tri.add_argument("--no-adjudicator", action="store_true", help="rules only, no LLM call")
+    tri.set_defaults(fn=cmd_triage)
+    wmk = sub.add_parser("watermark", help="optional: watermark removal-cost experiment (needs a GPU)")
+    wmk.add_argument("--config", required=True, help="configs/watermark/<name>.yaml")
+    wmk.add_argument("--out", default="runs/watermark")
+    wmk.set_defaults(fn=cmd_watermark)
     args = parser.parse_args(argv)
     return args.fn(args)
 

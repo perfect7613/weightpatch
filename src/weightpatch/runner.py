@@ -250,6 +250,40 @@ class HFRunner:
             counts.extend(int(x) for x in (~torch.isin(new, special)).sum(dim=1))
         return (texts, counts) if lengths else texts
 
+    @torch.no_grad()
+    def sample(self, prompts: Sequence[str], k: int = 4, max_new_tokens: int = 64, temperature: float = 0.8,
+               top_p: float = 0.95, seed: int = 0, lengths: bool = False):
+        """``k`` sampled completions per prompt: a list per prompt. With
+        ``lengths=True`` also the token counts, in the same shape."""
+        self._sync()
+        torch.manual_seed(seed)
+        texts: list[list[str]] = []
+        counts: list[list[int]] = []
+        special = None
+        for i in range(0, len(prompts), self.batch_size):
+            enc = self._encode(prompts[i : i + self.batch_size])
+            out = self.model.generate(
+                **enc, max_new_tokens=max_new_tokens, do_sample=True, temperature=temperature, top_p=top_p,
+                num_return_sequences=k, pad_token_id=self.tokenizer.pad_token_id,
+            )
+            new = out[:, enc["input_ids"].shape[1] :]
+            dec = self.tokenizer.batch_decode(new, skip_special_tokens=True)
+            if special is None:
+                special = torch.tensor(sorted(set(self.tokenizer.all_special_ids)), device=new.device)
+            cnt = [int(x) for x in (~torch.isin(new, special)).sum(dim=1)]
+            for j in range(len(dec) // k):
+                texts.append(dec[j * k:(j + 1) * k])
+                counts.append(cnt[j * k:(j + 1) * k])
+        return (texts, counts) if lengths else texts
+
+    def chat_head(self, prompt: str) -> str:
+        """The prompt as the model sees it before its answer starts."""
+        tok = self.tokenizer
+        if self.chat and getattr(tok, "chat_template", None):
+            return tok.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False,
+                                           add_generation_prompt=True)
+        return prompt + " "
+
     def _encode_texts(self, prompts: Sequence[str], answers: Sequence[str] | None):
         """Prompt (through the chat template) followed by answer text, so
         activations can be read across a whole answer."""

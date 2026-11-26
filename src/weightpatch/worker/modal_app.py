@@ -336,7 +336,9 @@ def episode(spec_yaml: str, name: str = "episode", model: str = "", effort: str 
     from weightpatch.model_client import CodexExecClient
     from weightpatch.worker import connect, remote_episode_parts
 
-    spec = yaml.safe_load(spec_yaml)
+    from weightpatch.arms import resolve_arm
+
+    spec = resolve_arm(yaml.safe_load(spec_yaml))  # the arm adds skills and a task paragraph
     agent = spec.pop("agent", {})
     out = Path(f"/runs/{name}")
     spec["out"] = str(out / "worker")
@@ -357,6 +359,7 @@ def episode(spec_yaml: str, name: str = "episode", model: str = "", effort: str 
         report = {"stopped": result.stopped, "turns": len(result.turns), "tool_free": result.tool_free,
                   "final_answer": result.final_answer, "verdicts": snap["verdicts"],
                   "direct_edit": snap["direct_edit"], "fraction_changed": snap["fraction_changed"],
+                  "arm": snap.get("arm"), "training": snap.get("training", []),
                   "budget": snap["budget"], "edits": snap["edits"], "manifest": patch["manifest"],
                   "usage": [t.usage for t in result.turns]}
         (out / "report.json").write_text(json.dumps(report, indent=2, default=str))
@@ -373,6 +376,57 @@ def episode(spec_yaml: str, name: str = "episode", model: str = "", effort: str 
         _keep_login(client)
         runs.commit()
     return json.loads(json.dumps(report, default=str))
+
+
+@app.function(**GPU_KW)
+def triage(spec_yaml: str, name: str = "triage", prior: str = "", model: str = "", adjudicate: bool = True) -> dict:
+    """Probe a problem and choose edit / posttrain / hybrid / none. ``prior`` is
+    a comma-separated list of earlier run names on the /runs volume."""
+    import yaml
+
+    from weightpatch.model_client import CodexExecClient
+    from weightpatch.triage import run_triage
+
+    spec = yaml.safe_load(spec_yaml)
+    agent = spec.get("agent", {})
+    client = None
+    if adjudicate:
+        client = CodexExecClient(model=model or agent.get("model", "gpt-6-astra").split(":")[-1], effort="medium",
+                                 auth_file=f"{LOGIN_HOME}/auth.json")
+    out = Path(f"/runs/{name}")
+    try:
+        result = run_triage(spec, out, prior=[f"/runs/{p.strip()}" for p in prior.split(",") if p.strip()],
+                            client=client)
+    finally:
+        if client is not None:
+            _keep_login(client)
+        runs.commit()
+    return {k: result[k] for k in ("route", "confidence", "reasons", "plan", "source")}
+
+
+@app.function(**{**GPU_KW, "memory": 131072})  # several sibling checkpoints live in host memory
+def watermark_experiment(config_yaml: str, name: str = "watermark") -> dict:
+    """The optional watermark removal-cost experiment (watermark/experiment.py)."""
+    import yaml
+
+    from weightpatch.watermark.experiment import WatermarkConfig, WatermarkExperiment
+
+    cfg = WatermarkConfig.from_dict(yaml.safe_load(config_yaml) or {})
+    try:
+        log = WatermarkExperiment(cfg, Path(f"/runs/{name}")).run()
+    finally:
+        runs.commit()
+    return json.loads(json.dumps({k: log.get(k) for k in ("stopped", "seconds", "steps")}, default=str))
+
+
+@app.local_entrypoint()
+def triage_main(spec: str, name: str = "triage", prior: str = "", model: str = ""):
+    print(json.dumps(triage.remote(Path(spec).read_text(), name, prior, model), indent=2))
+
+
+@app.local_entrypoint()
+def watermark_main(config: str = "configs/watermark/tql-tiny-aya.yaml", name: str = "watermark"):
+    print(json.dumps(watermark_experiment.remote(Path(config).read_text(), name), indent=2, default=str))
 
 
 # ------------------------------------------------------ report and publish

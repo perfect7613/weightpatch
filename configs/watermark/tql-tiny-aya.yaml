@@ -1,0 +1,22 @@
+# Optional watermark removal-cost experiment (src/weightpatch/watermark/experiment.py).
+#   modal run -m weightpatch.worker.modal_app::watermark_main --config configs/watermark/tql-tiny-aya.yaml --name wm-1
+model: CohereLabs/tiny-aya-global
+dtype: bfloat16
+key: replace-with-a-private-key   # the key decides the green list; do not publish the real one
+gamma: 0.25
+deltas: [1.5, 2.5, 4.0]
+fpr: 0.01
+n_train: 2000
+n_mark: 400
+n_probe: 96
+n_eval: 300
+tables: [9001, 9002, 9003]
+min_gain: 0.15
+specialist: {adapter: lora, rank: 16, steps: 600, lr: 0.0002, batch_size: 8,
+             targets: ["*mlp.down_proj.weight", "*self_attn.o_proj.weight"]}
+detachable: {adapter: lora, rank: 8, steps: 300, lr: 0.0002, batch_size: 8, last_layers: 2}
+entangled: {steps: 300, lr: 0.001, batch_size: 8, budget_cols: 256, block: 64, skill_weight: 1.0,
+            attribution_top: 48}
+attack: {rollback: [0.1, 0.25, 0.5], finetune_steps: [100, 300], fresh_steps: 600, quantize_bits: [8, 4],
+         lr: 0.0002}
+seed: 0
