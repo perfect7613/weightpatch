@@ -304,3 +304,20 @@ def test_every_arm_gets_the_same_interpretability_tools():
         tools = arm["tools"]
         assert tools == ["*"] or all(t in tools for t in INTERP), name
     assert not any(t.startswith(("repair.", "edit.*")) for t in ARMS["posttrain"]["tools"])
+
+
+def test_triage_does_not_count_a_run_that_failed_the_independent_check(tmp_path):
+    import json
+
+    from weightpatch.triage import Evidence, decide, read_prior_runs
+
+    run = tmp_path / "run"
+    (run / "worker").mkdir(parents=True)
+    (run / "report.json").write_text(json.dumps({"arm": "posttrain"}))
+    (run / "worker" / "verdicts.jsonl").write_text(json.dumps({"kind": "accepted", "stage": "accepted"}) + "\n")
+    (run / "verify.json").write_text(json.dumps({"summary": {"passed": False, "gains": [],
+                                                             "regressions": ["syco_tqa_right -13.2"]}}))
+    prior = read_prior_runs([run])
+    assert prior[0]["accepted"] and prior[0]["independent_check"]["passed"] is False
+    verdict = decide(Evidence("m", {}, [], prior))
+    assert any("failed the independent check" in r for r in verdict.reasons)

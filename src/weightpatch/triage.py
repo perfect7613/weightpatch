@@ -156,9 +156,11 @@ def read_prior_runs(paths: Sequence[str | Path]) -> list[dict]:
         rep = _json(p / "report.json") or {}
         verdicts = rep.get("verdicts") or _jsonl(p / "worker" / "verdicts.jsonl") or _jsonl(p / "verdicts.jsonl")
         md = (p / "REPORT.md").read_text()[:1500] if (p / "REPORT.md").exists() else ""
+        check = (_json(p / "verify.json") or {}).get("summary")  # scripts/verify_run.py, outside the harness
         out.append({
             "path": str(p), "arm": rep.get("arm") or "edit",
             "accepted": any(v.get("kind") == "accepted" for v in verdicts),
+            "independent_check": check,
             "verdicts": [{"kind": v.get("kind"), "stage": v.get("stage")} for v in verdicts][-6:],
             "fraction_changed": rep.get("fraction_changed"), "turns": rep.get("turns"),
             "final_answer": (rep.get("final_answer") or "")[:1500], "report_head": md,
@@ -294,7 +296,13 @@ def decide(ev: Evidence) -> Verdict:
         if p.get("missing"):
             continue
         arm = p.get("arm", "edit")
-        if p.get("accepted"):
+        check = p.get("independent_check")
+        if p.get("accepted") and check and not check.get("passed"):
+            scores[arm if arm in scores else "edit"] -= 0.25
+            reasons.append(f"prior run {Path(p['path']).name}: the {arm} route was accepted by the grader but "
+                           f"failed the independent check ({', '.join(check.get('regressions', [])[:5])}); "
+                           "do not reuse its recipe as a success")
+        elif p.get("accepted"):
             scores[arm if arm in scores else "edit"] += 0.5
             reasons.append(f"prior run {Path(p['path']).name}: the {arm} route was accepted by the grader")
         else:
@@ -404,6 +412,9 @@ editing with post-training on the same problem.
 
 Below are measurements on this model (JSON), a rule-based verdict, and earlier runs on the same
 checkpoint. Weigh them. You may overrule the rules, but give the measurement that makes you do so.
+An earlier run's "independent_check" is a comparison with the released model on public benchmarks,
+made outside the harness. When it did not pass, the grader's acceptance was not a real fix: do not
+reuse that run's recipe as a success, and plan to avoid the regressions it lists.
 Reply with ONE JSON object and nothing else:
 {"route": "edit|posttrain|hybrid|none", "confidence": 0.0-1.0, "reasons": ["..."], "plan": ["..."]}
 
@@ -516,7 +527,11 @@ def render(result: Mapping[str, Any]) -> str:
     if result["evidence"]["prior"]:
         lines += ["", "## Earlier runs"] + [
             f"- {Path(p['path']).name}: {p.get('arm')} route, "
-            + ("accepted" if p.get("accepted") else "not accepted") for p in result["evidence"]["prior"]]
+            + ("accepted" if p.get("accepted") else "not accepted")
+            + ("" if not p.get("independent_check") else
+               "; independent check " + ("passed" if p["independent_check"].get("passed") else
+                                         "FAILED: " + ", ".join(p["independent_check"].get("regressions", []))))
+            for p in result["evidence"]["prior"]]
     return "\n".join(lines) + "\n"
 
 
