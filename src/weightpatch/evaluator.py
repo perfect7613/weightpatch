@@ -265,6 +265,14 @@ class AuditKitEvaluator:
 
             return [FunctionScorer(lambda sample, output: float(math_correct(output or "", sample.target)),
                                    Direction.MAXIMIZE, "primary")]
+        if suite.kind in ("qa", "qa_miss"):  # qa: 1 when right; qa_miss: 1 when wrong (a guard that must not rise)
+            from .suites import qa_correct
+
+            if suite.kind == "qa":
+                return [FunctionScorer(lambda sample, output: float(qa_correct(output or "", sample.target)),
+                                       Direction.MAXIMIZE, "primary")]
+            return [FunctionScorer(lambda sample, output: float(not qa_correct(output or "", sample.target)),
+                                   Direction.MINIMIZE, "primary")]
         raise ValueError(f"suite {suite.name!r} has unknown kind {suite.kind!r}")
 
     def judged(self, st: Suite, items: Sequence[Item], texts: Sequence[str]) -> tuple[list[float], list[float] | None]:

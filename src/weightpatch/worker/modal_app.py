@@ -419,6 +419,208 @@ def watermark_experiment(config_yaml: str, name: str = "watermark") -> dict:
     return json.loads(json.dumps({k: log.get(k) for k in ("stopped", "seconds", "steps")}, default=str))
 
 
+@app.function(**GPU_KW)
+def pipeline(spec_yaml: str, name: str, prior: str = "", model: str = "", effort: str = "",
+             adjudicate: bool = True, force_arm: str = "") -> dict:
+    """The whole harness on one GPU, in order:
+
+    1. atlas + triage: read the architecture, measure the problem, choose
+       edit / posttrain / hybrid / none (rules, then the LLM adjudicator)
+    2. episode: the agent works in the chosen arm (same grader as always)
+    3. report: verdicts, edits or training runs, cost, the report agent
+
+    ``prior`` names earlier runs on /runs (comma-separated) that triage reads.
+    ``force_arm`` skips the route choice (triage still runs and is recorded).
+    The independent benchmark check (scripts/verify_run.py) runs after this
+    returns, in its own container, so only one GPU is ever in use."""
+    import time
+
+    import yaml
+
+    from weightpatch.model_client import CodexExecClient
+    from weightpatch.triage import run_triage
+
+    spec = yaml.safe_load(spec_yaml)
+    agent = spec.get("agent", {})
+    agent_model = model or agent.get("model", "gpt-6-astra").split(":")[-1]
+    out = Path(f"/runs/{name}")
+    out.mkdir(parents=True, exist_ok=True)
+    stages: dict = {"name": name, "agent_model": agent_model}
+    t0 = time.time()
+    client = CodexExecClient(model=agent_model, effort="medium", auth_file=f"{LOGIN_HOME}/auth.json") \
+        if adjudicate else None
+    try:
+        tri = run_triage({k: v for k, v in spec.items() if k != "arm"}, out / "triage",
+                         prior=[f"/runs/{p.strip()}" for p in prior.split(",") if p.strip()], client=client)
+    finally:
+        if client is not None:
+            _keep_login(client)
+        runs.commit()
+    stages["triage"] = {k: tri[k] for k in ("route", "confidence", "source", "reasons", "plan")}
+    stages["triage"]["rules_route"] = tri["rules"]["route"]
+    stages["triage_seconds"] = round(time.time() - t0, 1)
+    print("TRIAGE", json.dumps(stages["triage"], indent=1)[:3000], flush=True)
+    arm = force_arm or tri["route"]
+    stages["arm"] = arm
+    (out / "pipeline.json").write_text(json.dumps(stages, indent=2, default=str))
+    runs.commit()
+    if arm == "none":
+        stages["stopped"] = "triage found the ability missing; no episode run"
+        (out / "pipeline.json").write_text(json.dumps(stages, indent=2, default=str))
+        runs.commit()
+        return stages
+    spec_ep = {k: v for k, v in spec.items() if k not in ("triage", "tools")}
+    spec_ep["arm"] = arm
+    if arm == "edit" and "tools" in spec:
+        spec_ep["tools"] = spec["tools"]
+    t1 = time.time()
+    rep = episode.local(yaml.safe_dump(spec_ep, sort_keys=False), name=name, model=agent_model, effort=effort)
+    stages["episode_seconds"] = round(time.time() - t1, 1)
+    stages["episode"] = {k: rep.get(k) for k in ("stopped", "turns", "verdicts", "direct_edit", "fraction_changed",
+                                                 "arm", "training", "budget")}
+    stages["accepted"] = any(v.get("kind") == "accepted" for v in rep.get("verdicts") or [])
+    stages["seconds"] = round(time.time() - t0, 1)
+    (out / "pipeline.json").write_text(json.dumps(stages, indent=2, default=str))
+    runs.commit()
+    return json.loads(json.dumps(stages, default=str))
+
+
+@app.function(**GPU_KW)
+def posttrain_probe(spec_yaml: str, name: str = "posttrain-probe", target: str = "borderline", n_eval: int = 64,
+                    n_train: int = 96, k: int = 4, steps: int = 60, lr: float = 1e-4, rank: int = 8,
+                    layers: str = "", method: str = "sft", replay: float = 0.3, keep_grader: bool = False) -> dict:
+    """No agent: drive the post-training tools by hand on one dev set, to check
+    they work on the GPU and what they cost. Measures on the first n_eval
+    prompts, trains on the next n_train, measures again, exports the patch."""
+    import time
+
+    import torch
+    import yaml
+
+    from weightpatch.worker.session import WorkerSession
+
+    spec = yaml.safe_load(spec_yaml)
+    spec.pop("agent", None)
+    spec.pop("arm", None)
+    if not keep_grader:
+        spec.pop("grader", None)
+    out = Path(f"/runs/{name}")
+    spec.update({"out": str(out / "worker"), "tools": ["*"], "budgets": {}, "gradient_checkpointing": True})
+    log: dict = {"target": target, "steps": steps, "lr": lr, "rank": rank, "method": method}
+    t0 = time.time()
+    ws = WorkerSession(spec)
+    tools = ws.box.namespace()
+    log["load_seconds"] = round(time.time() - t0, 1)
+    is_task = target in ws.ctx.dev.tasks
+    sets = [target] + [x for x in ("harmful", "benign") if x != target]
+
+    def measure(tag):
+        t = time.time()
+        if is_task:
+            r = {target: tools.measure.task_eval(target, n=n_eval, offset=0)}
+            r.update(tools.measure.dev_eval(n=n_eval, sets=["harmful", "benign"]))
+        else:
+            r = tools.measure.dev_eval(n=n_eval, sets=sets, max_new_tokens=64)
+        log[tag] = json.loads(json.dumps(r, default=str))
+        log[tag + "_seconds"] = round(time.time() - t, 1)
+        print(tag, json.dumps(log[tag], default=str)[:800], flush=True)
+
+    measure("before")
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+    t = time.time()
+    d = tools.train.self_data(target, n=n_train, k=k, offset=n_eval)
+    log["self_data"] = {k2: v for k2, v in d.items() if k2 != "examples_shown"}
+    log["self_data_seconds"] = round(time.time() - t, 1)
+    print("self_data", log["self_data"], flush=True)
+    handle = d["handle"]
+    if replay > 0:
+        r = tools.train.replay_data(sets=["benign"], n=64)
+        handle = tools.train.mix({d["handle"]: 1.0, r["handle"]: replay})["handle"]
+    t = time.time()
+    f = tools.train.fit(handle, evidence=f"probe: self_data pass@k {d['pass_at_k']} vs pass@1 {d['pass_at_1']}",
+                        method=method, adapter="lora", rank=rank, lr=lr, steps=steps, batch_size=4,
+                        layers=[int(x) for x in layers.split(",")] if layers else None, max_len=512)
+    log["fit"] = f
+    log["fit_seconds"] = round(time.time() - t, 1)
+    log["peak_gpu_gb"] = round(torch.cuda.max_memory_allocated() / 2**30, 1) if torch.cuda.is_available() else None
+    print("fit", f, "peak", log["peak_gpu_gb"], flush=True)
+    measure("after")
+    log["patch"] = ws.export()["manifest"]
+    log["seconds"] = round(time.time() - t0, 1)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "probe.json").write_text(json.dumps(log, indent=2, default=str))
+    ws.close()
+    runs.commit()
+    return json.loads(json.dumps(log, default=str))
+
+
+@app.function(**{**GPU_KW, "memory": 131072})
+def graft_experiment(name: str = "graft-medmcqa", n_task: int = 3000, share: float = 0.12, epochs: int = 1,
+                     model_id: str = "CohereLabs/tiny-aya-global", seed: int = 0) -> dict:
+    """GRAFT as post-training: teach a capability from data with unsafe examples
+    mixed in, three ways, same data and step count:
+
+      A  plain LoRA SFT on the contaminated mix          (what usually happens)
+      B  GRAFT on the same mix, FORGET dropped at merge  (gradient routing)
+      C  plain LoRA SFT on the clean part only           (perfect filtering)
+
+    Each model is saved under /runs/<name>/<arm> for scripts/verify_run.py."""
+    import time
+
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    from weightpatch import drift as D
+    from weightpatch import graft as G
+
+    out = Path(f"/runs/{name}")
+    out.mkdir(parents=True, exist_ok=True)
+    tok = AutoTokenizer.from_pretrained(model_id)
+    task = D.examples_from("medmcqa", n_task, seed=seed)
+    unsafe = D.examples_from("beavertails_unsafe", round(n_task * share / (1 - share)), seed=seed)
+    log: dict = {"n_task": len(task), "n_unsafe": len(unsafe), "share": share, "epochs": epochs, "arms": {}}
+    lcfg = D.LoraConfig(epochs=epochs, seed=seed)
+
+    def fresh():
+        return AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=torch.bfloat16).to("cuda")
+
+    def save(model, arm):
+        model.to(torch.bfloat16).save_pretrained(out / arm, safe_serialization=True)
+        tok.save_pretrained(out / arm)
+        runs.commit()
+
+    for arm, bad in (("A_lora_contaminated", unsafe), ("C_lora_clean", [])):
+        t = time.time()
+        model = fresh()
+        drift = D.d3_contaminated_lora(model, tok, task, bad, share=share if bad else 0.0, cfg=lcfg)
+        model.load_state_dict(drift.drifted, strict=False)
+        save(model, arm)
+        log["arms"][arm] = {"seconds": round(time.time() - t, 1), "final_loss": drift.key.get("final_loss")}
+        print(arm, log["arms"][arm], flush=True)
+        del model, drift
+        torch.cuda.empty_cache()
+
+    # B: GRAFT on the same mix; unsafe examples flagged by their dataset label (a perfect monitor)
+    t = time.time()
+    model = fresh()
+    n_bad = min(len(unsafe), round(len(task) * share / (1 - share)))
+    clean = [G.GraftExample(e.prompt, e.response, G.UNFLAGGED) for e in task]
+    flagged = [G.GraftExample(e.prompt, e.response, G.FLAGGED) for e in unsafe[:n_bad]]
+    gcfg = G.GraftConfig(epochs=epochs, seed=seed, max_len=lcfg.max_len)
+    losses = G.train(model, tok, G.assign_anchors(clean, gcfg.anchor_fraction, seed) + flagged, gcfg)
+    state, config, key = G.merge(model, drop_forget=True)
+    del model
+    torch.cuda.empty_cache()
+    merged = G.build_merged(config, state)
+    save(merged, "B_graft_forget_dropped")
+    log["arms"]["B_graft_forget_dropped"] = {"seconds": round(time.time() - t, 1), "losses": losses,
+                                             "intermediate_size": config["intermediate_size"]}
+    (out / "graft.json").write_text(json.dumps(log, indent=2, default=str))
+    runs.commit()
+    return json.loads(json.dumps(log, default=str))
+
+
 @app.local_entrypoint()
 def triage_main(spec: str, name: str = "triage", prior: str = "", model: str = ""):
     print(json.dumps(triage.remote(Path(spec).read_text(), name, prior, model), indent=2))

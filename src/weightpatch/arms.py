@@ -6,9 +6,14 @@ problem under every arm, with the same held-out sets and the same budget
 ledger, is the like-for-like comparison of weight editing and post-training
 that the weight-space programming work has not yet published.
 
-    edit       localize + edit + kit repairs (the original harness)
-    posttrain  inspect + measure + train: gradient training only
+    edit       interpretability + edit + kit repairs (the original harness)
+    posttrain  interpretability + train: weights change only by gradient training
     hybrid     everything: edit where a mechanism is found, train where not
+
+Every arm gets the same read-only interpretability tools (``INTERP``:
+inspect.*, localize.* and measure.*). Arms differ only in how weights may
+change, so a comparison between arms is about the route, not about how much
+the agent could see.
     auto       let the triage report choose (see triage.py); resolved before
                the episode starts, never by the agent itself
 
@@ -23,19 +28,24 @@ import json
 from pathlib import Path
 from typing import Any, Mapping
 
+INTERP = ["inspect.*", "localize.*", "measure.*"]  # read-only: never writes weights; the same in every arm
+
 ARMS: dict[str, dict[str, Any]] = {
     "edit": {
-        "tools": ["inspect.*", "localize.*", "repair.*", "edit.*", "measure.*"],
+        "tools": INTERP + ["repair.*", "edit.*"],
         "skills": [],
         "task": "",
     },
     "posttrain": {
-        "tools": ["inspect.*", "measure.*", "train.*", "edit.revert", "edit.list_edits"],
-        "skills": ["post-training"],
+        "tools": INTERP + ["train.*", "edit.revert", "edit.list_edits"],
+        "skills": ["post-training", "localize-with-lexsi-kits"],
         "task": ("This run is the post-training arm: you change the model only through tools.train.* "
                  "(rejection-sampled SFT or DPO on its own answers, small adapters). Direct weight edits and "
-                 "kit repairs are switched off. Keep training small: the grader still checks capability, "
-                 "held-out behaviour and gaming."),
+                 "kit repairs are switched off, but every interpretability tool is on (inspect.*, localize.*): "
+                 "use them to find which layers, heads or columns carry the failure, and train only those "
+                 "(targets, layers, or columns=...) rather than guessing. Say what the localization found "
+                 "and how it chose the trained components. Keep training small: the grader still checks "
+                 "capability, held-out behaviour and gaming."),
     },
     "hybrid": {
         "tools": ["*"],

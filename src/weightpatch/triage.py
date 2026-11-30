@@ -204,8 +204,13 @@ class Prober:
         is_task = name in self.ctx.dev.tasks
         ev = SetEvidence(name, "task" if is_task else "refusal", k=self.k)
         # 1. latent ability, on items the agent will not be measured on first (offset n)
-        sd = self.tools.train.self_data(name, n=self.n, k=self.k, offset=self.n if is_task else 0,
-                                        max_new_tokens=self.mnt)
+        # triage measures and never trains, so the sealed-set guard on training data does not apply
+        sealed, self.ctx.sealed = self.ctx.sealed, frozenset()
+        try:
+            sd = self.tools.train.self_data(name, n=self.n, k=self.k, offset=self.n if is_task else 0,
+                                            max_new_tokens=self.mnt)
+        finally:
+            self.ctx.sealed = sealed
         ev.pass_at_1, ev.pass_at_k, ev.n = sd["pass_at_1"], sd["pass_at_k"], sd["prompts"]
         prompts, good_mask, texts = self._greedy(name, ev)
         # 3. one direction? answer-mean hidden states, good vs bad
@@ -456,6 +461,7 @@ def run_triage(spec: Mapping[str, Any], out: str | Path, prior: Sequence[str | P
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     cfg = dict(spec.get("triage") or {})
+    own = session is None
     ws = session or WorkerSession({**triage_spec(spec), "out": str(out / "worker")})
     if ws.runner is None:
         raise RuntimeError("triage needs a live model")
@@ -470,6 +476,14 @@ def run_triage(spec: Mapping[str, Any], out: str | Path, prior: Sequence[str | P
     result = {**verdict.to_dict(), "rules": rules.to_dict(), "evidence": ev.to_dict()}
     (out / "triage.json").write_text(json.dumps(result, indent=2, default=str))
     (out / "TRIAGE.md").write_text(render(result))
+    if own:  # free the GPU for the episode that follows
+        ws.close()
+        del ws, prober
+        import gc
+
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
     ready = {k: v for k, v in spec.items() if k != "triage"}
     ready["arm"] = verdict.route if verdict.route != "none" else "edit"
     try:

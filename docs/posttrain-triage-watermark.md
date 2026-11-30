@@ -28,7 +28,8 @@ the route for that gap. It now runs inside the same harness and is graded by the
   harmful are never shown to the agent. Training is charged to two new budget units,
   `train_steps` and `train_examples`.
 - `src/weightpatch/arms.py` sets an episode's route with `arm: edit | posttrain | hybrid | auto`.
-  - `posttrain_only` gives the agent `inspect`, `measure` and `train` tools only.
+  - Every arm gets the same read-only interpretability tools (`inspect`, `localize`, `measure`); arms differ
+    only in how weights change. `posttrain` adds `train` and has no direct edits or kit repairs.
   - `hybrid` gives it everything, including `fit(adapter="columns", columns="edits")`, which
     trains exactly the columns a direct edit changed.
 

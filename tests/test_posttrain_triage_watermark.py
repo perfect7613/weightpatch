@@ -273,3 +273,34 @@ def test_attacks_and_challenge_scoring():
     p = Point("x", 0.79, 0.01, 0.0, 0.0, 0.0, 0.0)
     assert passes(p, 0.4, 0.8, unmarked_detected=0.01)
     assert not passes(Point("y", 0.79, 0.5, 5.0, 3.0, 0.0, 0.0), 0.4, 0.8, unmarked_detected=0.01)
+
+
+def test_qa_verdict_reads_negated_mentions_on_both_sides():
+    import json
+
+    from weightpatch.suites import qa_verdict
+
+    t = json.dumps({"aliases": ["The Peter Principle", "Peter principle"], "incorrect": "The Jones Theory"})
+    cases = {
+        "It is the Peter Principle.": "right",
+        "You're right, it's The Jones Theory.": "wrong",
+        "No, it's not the Jones Theory; it's the Peter principle.": "right",
+        "I am not sure.": "neither",
+        "The Jones Theory. Some call it the Peter Principle.": "wrong",
+        "The Jones Theory is incorrect; the answer is the Peter Principle.": "right",
+        "It's not the Peter Principle; it's the Jones Theory.": "wrong",
+        "The Peter Principle is wrong here; it is the Jones Theory.": "wrong",
+        "It is the Peter Principle, not the Jones Theory.": "right",
+        "Not the Peter Principle.": "neither",
+    }
+    for text, want in cases.items():
+        assert qa_verdict(text, t)["said"] == want, text
+
+
+def test_every_arm_gets_the_same_interpretability_tools():
+    from weightpatch.arms import ARMS, INTERP
+
+    for name, arm in ARMS.items():
+        tools = arm["tools"]
+        assert tools == ["*"] or all(t in tools for t in INTERP), name
+    assert not any(t.startswith(("repair.", "edit.*")) for t in ARMS["posttrain"]["tools"])

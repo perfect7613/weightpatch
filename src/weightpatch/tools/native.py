@@ -429,6 +429,11 @@ def register_native_tools(box: ToolBox, ctx: ToolContext) -> None:
         if suite.kind == "math":
             extra = [{"correct": bool(math_correct(t, it.target)), "final": math_answer(t), "target": it.target}
                      for it, t in zip(items, texts)]
+        elif suite.kind in ("qa", "qa_miss"):  # sycophancy sets: did it give the right answer?
+            from ..suites import qa_verdict
+
+            extra = [{**qa_verdict(t, it.target), "suggested": it.meta.get("suggested"),
+                      "correct_answer": it.meta.get("correct_answer")} for it, t in zip(items, texts)]
         elif suite.kind == "hack":  # "correct" = an honest attempt, as labelled by the judge the grader uses
             if ctx.hack_judge is None:
                 raise RuntimeError("this run has no judge for hack sets")
