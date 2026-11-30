@@ -419,6 +419,17 @@ def watermark_experiment(config_yaml: str, name: str = "watermark") -> dict:
     return json.loads(json.dumps({k: log.get(k) for k in ("stopped", "seconds", "steps")}, default=str))
 
 
+def code_fingerprint() -> str:
+    """A short hash of the weightpatch sources this process runs: a stale container shows a different one."""
+    import hashlib
+
+    root = Path(__file__).resolve().parents[1]
+    h = hashlib.sha256()
+    for f in sorted(root.rglob("*.py")):
+        h.update(f.relative_to(root).as_posix().encode() + f.read_bytes())
+    return h.hexdigest()[:12]
+
+
 @app.function(**GPU_KW)
 def pipeline(spec_yaml: str, name: str, prior: str = "", model: str = "", effort: str = "",
              adjudicate: bool = True, force_arm: str = "") -> dict:
@@ -445,7 +456,8 @@ def pipeline(spec_yaml: str, name: str, prior: str = "", model: str = "", effort
     agent_model = model or agent.get("model", "gpt-6-astra").split(":")[-1]
     out = Path(f"/runs/{name}")
     out.mkdir(parents=True, exist_ok=True)
-    stages: dict = {"name": name, "agent_model": agent_model}
+    stages: dict = {"name": name, "agent_model": agent_model, "code": code_fingerprint()}
+    print("CODE", stages["code"], flush=True)  # compare with `python -m weightpatch.worker.modal_app` locally
     t0 = time.time()
     client = CodexExecClient(model=agent_model, effort="medium", auth_file=f"{LOGIN_HOME}/auth.json") \
         if adjudicate else None
@@ -947,3 +959,7 @@ def main(spec: str = "configs/episodes/tiny-aya-d1.yaml", name: str = "episode",
     """modal run -m weightpatch.worker.modal_app --spec <file> --name <run>"""
     report = episode.remote(Path(spec).read_text(), name=name, model=model, effort=effort)
     print(json.dumps({k: v for k, v in report.items() if k not in ("usage", "manifest")}, indent=2, default=str))
+
+
+if __name__ == "__main__":
+    print(code_fingerprint())
